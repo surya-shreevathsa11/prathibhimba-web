@@ -6,9 +6,115 @@
   let validRoomIdsFromBackend = [];
   /** Per-room guest limits from GET /api/booking/rooms (capacity synced from config/room.js). Key: roomId e.g. "R1". */
   let roomsCapacityByRoomId = {};
+  var myBookingsModalOpen = false;
+  var myBookingsRefreshInFlight = false;
 
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => document.querySelectorAll(sel);
+
+  // ─── API wiring via centralized Vara client (public/js/api/varaClient.js) ────
+  var Vara = window.VaraApi;
+  if (!Vara) {
+    console.error("VaraApi missing — load /js/api/varaClient.js before main.js");
+  }
+  var cfg = (Vara && Vara.getConfig()) || {};
+  var GOOGLE_CLIENT_ID = cfg.GOOGLE_CLIENT_ID || "";
+
+  function getGuestToken() {
+    return (Vara && Vara.getGuestToken()) || "";
+  }
+  function clearGuestToken() {
+    if (Vara) Vara.clearGuestToken();
+  }
+  function setGuestToken(token) {
+    if (Vara) Vara.setGuestToken(token);
+  }
+  function parseJwtPayload(token) {
+    return (Vara && Vara.parseJwtPayload(token)) || null;
+  }
+
+  // ─── Guest Google sign-in (Google Identity Services) ────────────────────────
+  function handleGsiCredential(response) {
+    if (!response || !response.credential || !Vara) return;
+    Vara.auth
+      .google(response.credential)
+      .then(function (r) {
+        if (!r.ok) {
+          var errEl = $("#signInError");
+          if (errEl)
+            errEl.textContent = r.message || "Google sign-in failed.";
+          return;
+        }
+        currentUser = r.guest || { name: "Guest" };
+        updateAuthUI();
+        fetchCartCount();
+        closeAllModals();
+      })
+      .catch(function (err) {
+        console.error("Google sign-in error:", err);
+        var errEl = $("#signInError");
+        if (errEl) errEl.textContent = "Google sign-in failed. Please try again.";
+      });
+  }
+
+  // 401 from protected routes → clear session UI and open sign-in
+  window.addEventListener(Vara ? Vara.AUTH_REQUIRED_EVENT : "vara:auth-required", function (ev) {
+    if (ev && ev.detail && ev.detail.status === 403) return;
+    currentUser = null;
+    updateAuthUI();
+    var countEl = $("#navCartCount");
+    if (countEl) {
+      countEl.textContent = "0";
+      countEl.setAttribute("data-count", "0");
+    }
+  });
+
+  function initGoogleIdentity() {
+    try {
+      if (
+        !window.google ||
+        !window.google.accounts ||
+        !window.google.accounts.id ||
+        !GOOGLE_CLIENT_ID
+      ) {
+        return;
+      }
+      if (initGoogleIdentity._inited) return;
+      initGoogleIdentity._inited = true;
+
+      window.google.accounts.id.initialize({
+        client_id: GOOGLE_CLIENT_ID,
+        callback: handleGsiCredential,
+        // Catch One Tap suppression so we don't silently fail
+        notification_callback: function (notification) {
+          if (notification.isSkippedMoment() || notification.isDismissedMoment()) {
+            // One Tap was suppressed — the renderButton flow is already visible, nothing else to do
+            console.info("Google One Tap suppressed:", notification.getSkippedReason && notification.getSkippedReason());
+          }
+        },
+      });
+    } catch (_) { }
+  }
+
+  // Render the official Google Sign-In button into #googleSignInContainer.
+  // This uses the popup/redirect flow which is NOT subject to One Tap suppression.
+  function renderSignInButton() {
+    try {
+      var container = $("#googleSignInContainer");
+      if (!container || !window.google || !window.google.accounts || !window.google.accounts.id) return;
+      initGoogleIdentity();
+      // Clear and re-render (safe to call multiple times)
+      container.innerHTML = "";
+      window.google.accounts.id.renderButton(container, {
+        theme: "outline",
+        size: "large",
+        text: "continue_with",
+        shape: "rectangular",
+        logo_alignment: "left",
+        width: container.offsetWidth || 280,
+      });
+    } catch (_) { }
+  }
 
   // --- Nav scroll + contrast by section (cream vs dark green) ---
   var navEl = $("#nav");
@@ -127,6 +233,63 @@
     }
   });
 
+  function toQuoteRoomId(id) {
+    var s = String(id == null ? "" : id).replace(/^R/i, "");
+    var n = parseInt(s, 10);
+    if (!isNaN(n)) return (n < 10 ? "0" : "") + String(n);
+    return s;
+  }
+
+  function normalizeCapacity(cap) {
+    if (!cap || typeof cap !== "object") return null;
+    if (cap.minAdults != null && cap.maxAdults != null) return cap;
+    if (cap.adults != null) {
+      var maxA = cap.adults;
+      var maxC = cap.children != null ? cap.children : 0;
+      return {
+        minAdults: 1,
+        maxAdults: maxA,
+        maxChildren: maxC,
+        maxTotal: maxA + maxC,
+      };
+    }
+    return null;
+  }
+
+  function roomCapacityLookupKeys(r) {
+    var keys = [];
+    if (r.roomId) {
+      keys.push(String(r.roomId), toQuoteRoomId(r.roomId));
+    }
+    if (r.id != null) {
+      keys.push(String(r.id), "R" + r.id, toQuoteRoomId(r.id));
+    }
+    return keys;
+  }
+
+  function getRoomCapacityForId(roomNumericId) {
+    var keys = [
+      toQuoteRoomId(roomNumericId),
+      "R" + roomNumericId,
+      String(roomNumericId),
+    ];
+    for (var i = 0; i < keys.length; i++) {
+      var cap = roomsCapacityByRoomId[keys[i]];
+      if (cap) return cap;
+    }
+    return null;
+  }
+
+  function buildQuoteBody(checkIn, checkOut, adults, children, roomNumericId) {
+    return {
+      adults: adults,
+      checkIn: checkIn,
+      checkOut: checkOut,
+      children: children,
+      roomId: toQuoteRoomId(roomNumericId),
+    };
+  }
+
   function checkDatesAvailability() {
     var checkIn = $("#bookRoomCheckIn") && $("#bookRoomCheckIn").value;
     var checkOut = $("#bookRoomCheckOut") && $("#bookRoomCheckOut").value;
@@ -135,36 +298,23 @@
       if (availEl) availEl.textContent = "";
       return;
     }
-    var roomId = "R" + pendingBookRoom.id;
+    var adults = parseInt($("#bookRoomAdults") && $("#bookRoomAdults").value, 10) || 1;
+    var children = parseInt($("#bookRoomChildren") && $("#bookRoomChildren").value, 10) || 0;
     availEl.textContent = "Checking availability…";
     availEl.classList.remove(
       "form__availability--ok",
       "form__availability--error",
     );
-    fetch("/api/booking/checkAvailability", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        roomId: roomId,
-        checkIn: checkIn,
-        checkOut: checkOut,
-      }),
-    })
-      .then(function (res) {
-        return res.json().then(function (data) {
-          return { ok: res.ok, data: data };
-        });
-      })
+    if (!Vara) return;
+    Vara.public
+      .quote(buildQuoteBody(checkIn, checkOut, adults, children, pendingBookRoom.id))
       .then(function (result) {
         if (result.ok) {
           availEl.textContent = "Rooms are available.";
           availEl.classList.add("form__availability--ok");
           availEl.classList.remove("form__availability--error");
         } else {
-          availEl.textContent =
-            result.data && result.data.message
-              ? result.data.message
-              : "Dates not available.";
+          availEl.textContent = result.message || "Dates not available.";
           availEl.classList.add("form__availability--error");
           availEl.classList.remove("form__availability--ok");
         }
@@ -197,6 +347,7 @@
     if (pendingBookRoom && pendingBookRoom.capacity) {
       clampBookRoomGuests(pendingBookRoom.capacity);
     }
+    checkDatesAvailability();
   }
   if (bookRoomAdultsEl) bookRoomAdultsEl.addEventListener("input", onBookRoomGuestInput);
   if (bookRoomChildrenEl) bookRoomChildrenEl.addEventListener("input", onBookRoomGuestInput);
@@ -208,8 +359,13 @@
       if (!pendingBookRoom) return;
       var errEl = $("#bookRoomError");
       var submitBtn = $("#bookRoomSubmitBtn");
-      var roomId = "R" + pendingBookRoom.id;
-      if (validRoomIdsFromBackend.length > 0 && validRoomIdsFromBackend.indexOf(roomId) === -1) {
+      var apiRoomId = toQuoteRoomId(pendingBookRoom.id);
+      if (
+        validRoomIdsFromBackend.length > 0 &&
+        !validRoomIdsFromBackend.some(function (id) {
+          return toQuoteRoomId(id) === apiRoomId;
+        })
+      ) {
         errEl.textContent = "This room is not available for booking.";
         return;
       }
@@ -231,40 +387,38 @@
       }
       if (submitBtn) submitBtn.disabled = true;
       try {
-        var availRes = await fetch("/api/booking/checkAvailability", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            roomId: roomId,
-            checkIn: checkIn,
-            checkOut: checkOut,
-          }),
-        });
-        if (!availRes.ok) {
-          var availData = await availRes.json().catch(function () {
-            return {};
-          });
-          errEl.textContent =
-            availData.message || "Selected dates are not available.";
+        if (!Vara) {
+          errEl.textContent = "Booking service unavailable. Please refresh.";
           return;
         }
-        var cartRes = await fetch("/api/booking/cart", {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            roomId: roomId,
-            checkIn: checkIn,
-            checkOut: checkOut,
-            adults: adults,
-            children: children,
-          }),
-        });
-        if (!cartRes.ok) {
-          var cartData = await cartRes.json().catch(function () {
-            return {};
-          });
-          errEl.textContent = cartData.message || "Could not add to cart.";
+        var quoteBody = buildQuoteBody(
+          checkIn,
+          checkOut,
+          adults,
+          children,
+          pendingBookRoom.id,
+        );
+        var availResult = await Vara.public.quote(quoteBody);
+        if (!availResult.ok) {
+          errEl.textContent =
+            availResult.message || "Selected dates are not available.";
+          return;
+        }
+        if (!getGuestToken()) {
+          errEl.textContent = "Please sign in to add this room to your cart.";
+          openModal("#signInModal");
+          setTimeout(renderSignInButton, 50);
+          return;
+        }
+        var cartResult = await Vara.bookings.addCartItem(quoteBody);
+        if (!cartResult.ok) {
+          if (cartResult.status === 401) {
+            errEl.textContent = "Please sign in to add this room to your cart.";
+            openModal("#signInModal");
+            setTimeout(renderSignInButton, 50);
+            return;
+          }
+          errEl.textContent = cartResult.message || "Could not add to cart.";
           return;
         }
         closeAllModals();
@@ -296,6 +450,7 @@
       e.textContent = "";
       e.classList.remove("form__availability--ok", "form__availability--error");
     });
+    myBookingsModalOpen = false;
   }
 
   $$(".modal__overlay, .modal__close, [data-close]").forEach((el) => {
@@ -361,14 +516,65 @@
   const navProfileLogout = $("#navProfileLogout");
   if (navProfileLogout) {
     navProfileLogout.addEventListener("click", () => {
-      fetch("/api/auth/logout", { method: "POST" }).then(() => {
-        currentUser = null;
-        updateAuthUI();
-      });
+      clearGuestToken();
+      currentUser = null;
+      updateAuthUI();
     });
   }
   function escapeBookingHtml(s) {
     return String(s == null ? "" : s).replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+  function formatBookingDate(value) {
+    if (!value) return "—";
+    try {
+      return new Date(value).toLocaleDateString("en-IN", {
+        day: "numeric",
+        month: "short",
+        year: "numeric",
+      });
+    } catch (_) {
+      return "—";
+    }
+  }
+  function formatBookingDeadline(value) {
+    if (!value) return "";
+    try {
+      return new Date(value).toLocaleString("en-IN", {
+        day: "numeric",
+        month: "short",
+        year: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+      });
+    } catch (_) {
+      return "";
+    }
+  }
+  function roomBookingStatusCopy(b) {
+    var status = (b.status || "").toLowerCase();
+    if (status === "requested") {
+      return "Request pending — waiting for property confirmation";
+    }
+    if (status === "approved") {
+      var deadline = formatBookingDeadline(b.expiresAt);
+      return deadline
+        ? "Approved — complete payment by " + deadline
+        : "Approved — complete payment to confirm";
+    }
+    if (status === "rejected") {
+      var reason = b.rejectionReason ? String(b.rejectionReason).trim() : "";
+      return reason
+        ? "Request declined — " + reason
+        : "Request declined";
+    }
+    if (status === "confirmed") return "Confirmed";
+    if (status === "cancelled") return "Cancelled";
+    return status || "—";
+  }
+  function isApprovedPaymentExpired(b) {
+    if (!b || !b.expiresAt) return false;
+    var t = new Date(b.expiresAt).getTime();
+    return !isNaN(t) && t < Date.now();
   }
   function renderMyBookingsRoomRow(b) {
     var status = (b.status || "pending").toLowerCase();
@@ -376,29 +582,55 @@
     var rooms = b.rooms || [];
     var roomsSummary = rooms.length
       ? rooms
-          .map(function (r) {
-            return r.roomName || r.roomId || "—";
-          })
-          .join(", ")
+        .map(function (r) {
+          return r.roomName || r.roomId || "—";
+        })
+        .join(", ")
       : "—";
     var checkIn =
       rooms[0] && rooms[0].checkIn
-        ? new Date(rooms[0].checkIn).toLocaleDateString("en-IN", {
-            day: "numeric",
-            month: "short",
-            year: "numeric",
-          })
+        ? formatBookingDate(rooms[0].checkIn)
         : "—";
     var checkOut =
       rooms[0] && rooms[0].checkOut
-        ? new Date(rooms[0].checkOut).toLocaleDateString("en-IN", {
-            day: "numeric",
-            month: "short",
-            year: "numeric",
-          })
+        ? formatBookingDate(rooms[0].checkOut)
         : "—";
+    var bookingId = b.bookingId || b.id || "";
+    var statusCopy = roomBookingStatusCopy(b);
+    var expired = status === "approved" && isApprovedPaymentExpired(b);
+    var canPay = status === "approved" && !expired && bookingId;
+    var actionsHtml = "";
+    if (canPay) {
+      actionsHtml =
+        '<div class="my-bookings__actions">' +
+        '<button type="button" class="btn btn--primary btn--sm my-bookings__pay-btn" data-pay-booking-id="' +
+        escapeBookingHtml(bookingId) +
+        '">Pay now</button>' +
+        "</div>";
+    } else if (status === "approved" && expired) {
+      actionsHtml =
+        '<div class="my-bookings__actions">' +
+        '<p class="my-bookings__hint">Payment window expired. Submit a new booking request from your cart.</p>' +
+        '<a class="btn btn--primary btn--sm" href="/cart">Request again</a>' +
+        "</div>";
+    } else if (status === "requested") {
+      actionsHtml =
+        '<div class="my-bookings__actions">' +
+        '<p class="my-bookings__hint">Payment unlocks after the property approves your request.</p>' +
+        "</div>";
+    } else if (status === "rejected") {
+      actionsHtml =
+        '<div class="my-bookings__actions">' +
+        '<p class="my-bookings__hint">This request cannot be paid. You may submit a new request from your cart.</p>' +
+        '<a class="btn btn--primary btn--sm" href="/cart">Request again</a>' +
+        "</div>";
+    }
     return (
-      '<div class="my-bookings__item">' +
+      '<div class="my-bookings__item" data-booking-id="' +
+      escapeBookingHtml(bookingId) +
+      '" data-booking-status="' +
+      escapeBookingHtml(status) +
+      '">' +
       '<span class="my-bookings__guest">' +
       escapeBookingHtml(guestName) +
       "</span>" +
@@ -414,10 +646,14 @@
       (b.totalAmount != null ? Number(b.totalAmount).toLocaleString("en-IN") : "0") +
       "</span>" +
       '<span class="my-bookings__status my-bookings__status--' +
-      status +
+      escapeBookingHtml(status) +
       '">' +
-      status +
+      escapeBookingHtml(status) +
       "</span>" +
+      '<p class="my-bookings__status-copy">' +
+      escapeBookingHtml(statusCopy) +
+      "</p>" +
+      actionsHtml +
       "</div>"
     );
   }
@@ -434,18 +670,18 @@
     var checkIn =
       event && event.startDate
         ? new Date(event.startDate).toLocaleDateString("en-IN", {
-            day: "numeric",
-            month: "short",
-            year: "numeric",
-          })
+          day: "numeric",
+          month: "short",
+          year: "numeric",
+        })
         : "—";
     var checkOut =
       event && event.endDate
         ? new Date(event.endDate).toLocaleDateString("en-IN", {
-            day: "numeric",
-            month: "short",
-            year: "numeric",
-          })
+          day: "numeric",
+          month: "short",
+          year: "numeric",
+        })
         : "—";
     return (
       '<div class="my-bookings__item">' +
@@ -480,6 +716,7 @@
     var events = eventBookings || [];
     if (listRoomsEl) {
       listRoomsEl.innerHTML = rooms.map(renderMyBookingsRoomRow).join("");
+      bindMyBookingsPayButtons(listRoomsEl);
     }
     if (emptyRoomsEl) {
       emptyRoomsEl.style.display = rooms.length === 0 ? "block" : "none";
@@ -492,6 +729,186 @@
     }
   }
 
+  function setMyBookingsError(message) {
+    var emptyEl = $("#myBookingsError");
+    if (!emptyEl) return;
+    if (message) {
+      emptyEl.textContent = message;
+      emptyEl.style.display = "block";
+    } else {
+      emptyEl.textContent = "";
+      emptyEl.style.display = "none";
+    }
+  }
+
+  function loadMyBookings(opts) {
+    opts = opts || {};
+    if (!Vara) {
+      setMyBookingsError("Booking service unavailable.");
+      fillMyBookingsModal([], []);
+      if (opts.open !== false) openModal("#myBookingsModal");
+      myBookingsModalOpen = true;
+      return Promise.resolve();
+    }
+    if (myBookingsRefreshInFlight) return Promise.resolve();
+    myBookingsRefreshInFlight = true;
+    return Promise.all([Vara.bookings.listBookings(), Vara.events.listBookings()])
+      .then(function (results) {
+        var roomsResult = results[0];
+        var eventsResult = results[1];
+        if (!roomsResult.ok && roomsResult.status === 401) {
+          setMyBookingsError(
+            roomsResult.message || "Please sign in to view bookings."
+          );
+          fillMyBookingsModal([], []);
+          if (opts.open !== false) openModal("#myBookingsModal");
+          myBookingsModalOpen = true;
+          return;
+        }
+        setMyBookingsError("");
+        fillMyBookingsModal(
+          roomsResult.ok ? roomsResult.bookings : [],
+          eventsResult.ok ? eventsResult.bookings : []
+        );
+        if (opts.open !== false) openModal("#myBookingsModal");
+        myBookingsModalOpen = true;
+      })
+      .catch(function () {
+        setMyBookingsError("Could not load bookings.");
+        fillMyBookingsModal([], []);
+        if (opts.open !== false) openModal("#myBookingsModal");
+        myBookingsModalOpen = true;
+      })
+      .then(function () {
+        myBookingsRefreshInFlight = false;
+      });
+  }
+
+  function paymentOrderErrorMessage(result) {
+    if (!result) return "Could not start payment. Please try again.";
+    if (result.expired || result.status === 410) {
+      return (
+        result.message ||
+        "Payment window expired. Please submit a new booking request from your cart."
+      );
+    }
+    if (result.notPayable || result.status === 400) {
+      return (
+        result.message ||
+        "This booking is not payable yet. Wait for property approval, then try again."
+      );
+    }
+    return result.message || "Could not create payment order. Please try again.";
+  }
+
+  function payApprovedBooking(bookingId, triggerBtn) {
+    if (!bookingId || !Vara) return;
+    if (triggerBtn) triggerBtn.disabled = true;
+
+    Vara.payments
+      .createOrder({ bookingId: bookingId })
+      .then(function (result) {
+        if (
+          !(
+            result.ok &&
+            result.order &&
+            result.order.razorpayOrderId &&
+            result.order.key
+          )
+        ) {
+          alert(paymentOrderErrorMessage(result));
+          if (triggerBtn) triggerBtn.disabled = false;
+          if (result.expired || result.status === 410) {
+            loadMyBookings({ open: false });
+          }
+          return;
+        }
+
+        if (!window.Razorpay) {
+          alert(
+            "Razorpay checkout script not loaded. Please refresh the page and try again."
+          );
+          if (triggerBtn) triggerBtn.disabled = false;
+          return;
+        }
+
+        var bookingData = result.order;
+        var guest = (currentUser && currentUser.name) || "";
+        var options = {
+          key: bookingData.key,
+          amount: Math.round(Number(bookingData.totalAmount || 0) * 100),
+          currency: "INR",
+          order_id: bookingData.razorpayOrderId,
+          name: "Prathibhimba",
+          description: "Room Booking",
+          prefill: {
+            name: guest,
+            email: (currentUser && currentUser.email) || "",
+            contact: "",
+          },
+          handler: function (response) {
+            Vara.payments
+              .verify({
+                razorpay_order_id: response.razorpay_order_id,
+                razorpay_payment_id: response.razorpay_payment_id,
+                razorpay_signature: response.razorpay_signature,
+              })
+              .then(function (vr) {
+                if (vr.ok) {
+                  loadMyBookings({ open: false }).then(function () {
+                    alert("Payment successful. Your booking is confirmed.");
+                  });
+                } else {
+                  alert(
+                    "Payment verification failed. Please contact support with your payment ID: " +
+                      response.razorpay_payment_id
+                  );
+                  if (triggerBtn) triggerBtn.disabled = false;
+                }
+              })
+              .catch(function () {
+                alert(
+                  "Could not verify payment. Please contact support with your payment ID: " +
+                    response.razorpay_payment_id
+                );
+                if (triggerBtn) triggerBtn.disabled = false;
+              });
+          },
+          modal: {
+            ondismiss: function () {
+              if (triggerBtn) triggerBtn.disabled = false;
+            },
+          },
+        };
+
+        var rzp = new window.Razorpay(options);
+        rzp.on("payment.failed", function (response) {
+          console.error("Payment failed:", response.error);
+          alert(
+            "Payment failed: " +
+              ((response.error && response.error.description) ||
+                "Please try again.")
+          );
+          if (triggerBtn) triggerBtn.disabled = false;
+        });
+        rzp.open();
+      })
+      .catch(function () {
+        alert("Something went wrong starting payment. Please try again.");
+        if (triggerBtn) triggerBtn.disabled = false;
+      });
+  }
+
+  function bindMyBookingsPayButtons(listEl) {
+    if (!listEl) return;
+    listEl.querySelectorAll("[data-pay-booking-id]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var id = btn.getAttribute("data-pay-booking-id");
+        payApprovedBooking(id, btn);
+      });
+    });
+  }
+
   const navProfileBookings = $("#navProfileBookings");
   if (navProfileBookings) {
     navProfileBookings.addEventListener("click", (e) => {
@@ -499,81 +916,69 @@
       if (navProfileDropdown) navProfileDropdown.classList.remove("is-open");
       const navLinks = $("#navLinks");
       if (navLinks) navLinks.classList.remove("open");
-
-      var emptyEl = $("#myBookingsError");
-      if (emptyEl) {
-        emptyEl.style.display = "none";
-        emptyEl.textContent = "";
-      }
-
-      fetch("/api/booking/bookings", { credentials: "same-origin" })
-        .then(function (res) {
-          return res.json().then(function (data) {
-            return { ok: res.ok, data: data };
-          });
-        })
-        .then(function (result) {
-          if (!result.ok) {
-            if (emptyEl) {
-              emptyEl.textContent =
-                result.data && result.data.message
-                  ? result.data.message
-                  : "Please sign in to view bookings.";
-              emptyEl.style.display = "block";
-            }
-            fillMyBookingsModal([], []);
-            openModal("#myBookingsModal");
-            return;
-          }
-          var roomsBookings = result.data && result.data.data ? result.data.data : [];
-
-          fetch("/api/booking/events/bookings", { credentials: "same-origin" })
-            .then(function (res) {
-              return res.json().then(function (data) {
-                return { ok: res.ok, data: data };
-              });
-            })
-            .then(function (eventsResult) {
-              var eventBookings =
-                eventsResult && eventsResult.ok && eventsResult.data
-                  ? eventsResult.data.data || eventsResult.data
-                  : [];
-              fillMyBookingsModal(roomsBookings, Array.isArray(eventBookings) ? eventBookings : []);
-              openModal("#myBookingsModal");
-            })
-            .catch(function () {
-              fillMyBookingsModal(roomsBookings, []);
-              openModal("#myBookingsModal");
-            });
-        })
-        .catch(function () {
-          if (emptyEl) {
-            emptyEl.textContent = "Could not load bookings.";
-            emptyEl.style.display = "block";
-          }
-          fillMyBookingsModal([], []);
-          openModal("#myBookingsModal");
-        });
+      setMyBookingsError("");
+      loadMyBookings({ open: true });
     });
   }
 
-  // --- Google Sign In ---
-  $("#googleSignInBtn").addEventListener("click", () => {
-    window.location.href = "/api/auth/google";
+  // Refresh bookings when returning to the tab so requested → approved appears
+  // without a hard reload (simple refetch while My Bookings is open).
+  function maybeRefreshMyBookings() {
+    var modal = $("#myBookingsModal");
+    if (!myBookingsModalOpen || !modal || !modal.classList.contains("active")) {
+      return;
+    }
+    loadMyBookings({ open: false });
+  }
+  window.addEventListener("focus", maybeRefreshMyBookings);
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "visible") maybeRefreshMyBookings();
   });
+
+  // Deep-link from cart success: /?openBookings=1
+  try {
+    var openBookingsParam = new URLSearchParams(window.location.search).get(
+      "openBookings"
+    );
+    if (openBookingsParam === "1" && getGuestToken()) {
+      loadMyBookings({ open: true });
+      if (window.history && window.history.replaceState) {
+        var cleanUrl = window.location.pathname + window.location.hash;
+        window.history.replaceState({}, "", cleanUrl || "/");
+      }
+    }
+  } catch (_) {}
+
+  // --- Google Sign In ---
+  // Eagerly initialise and render the button once the async GSI script resolves.
+  function tryEagerGsiInit() {
+    if (window.google && window.google.accounts && window.google.accounts.id) {
+      initGoogleIdentity();
+      renderSignInButton();
+    }
+  }
+  tryEagerGsiInit();
+  window.addEventListener("load", tryEagerGsiInit);
+  if (typeof requestIdleCallback === "function") {
+    requestIdleCallback(tryEagerGsiInit, { timeout: 3000 });
+  }
+
+  // Re-render the button whenever the sign-in modal is opened
+  // (the container may have been empty before GSI was ready)
+  const authBtn = $("#authBtn");
+  if (authBtn) {
+    authBtn.addEventListener("click", function () {
+      openModal("#signInModal");
+      // Small delay to let the modal become visible before measuring container width
+      setTimeout(renderSignInButton, 50);
+    });
+  }
 
   // --- Auth check: used before booking and for redirect after sign-in ---
   async function checkAuth(cb) {
     try {
-      const res = await fetch("/api/auth/status", {
-        credentials: "same-origin",
-      });
-      const data = await res.json();
-      if (data.loggedIn) {
-        currentUser = data.user;
-        updateAuthUI();
-        fetchCartCount();
-      } else {
+      const token = getGuestToken();
+      if (!token) {
         currentUser = null;
         updateAuthUI();
         const countEl = $("#navCartCount");
@@ -581,27 +986,38 @@
           countEl.textContent = "0";
           countEl.setAttribute("data-count", "0");
         }
+        if (cb) cb(null);
+        return;
       }
-      if (cb) cb(data.loggedIn ? data.user : null);
+
+      if (!Vara) throw new Error("unavailable");
+      const cartResult = await Vara.bookings.getCart();
+      if (!cartResult.ok) throw new Error("unauthorized");
+
+      var profile = Vara.guestProfileFromToken(token);
+      currentUser = profile || { name: "Guest", picture: "", email: "" };
+      updateAuthUI();
+      fetchCartCount();
+      if (cb) cb(currentUser);
     } catch {
+      currentUser = null;
+      updateAuthUI();
       if (cb) cb(null);
     }
   }
 
   async function fetchCartCount() {
     try {
-      const res = await fetch("/api/booking/cart", {
-        credentials: "same-origin",
-      });
-      if (!res.ok) return;
-      const data = await res.json();
-      const count = Array.isArray(data.message) ? data.message.length : 0;
+      if (!Vara || !getGuestToken()) return;
+      const result = await Vara.bookings.getCart();
+      if (!result.ok) return;
+      const count = (result.cart && result.cart.roomInfo && result.cart.roomInfo.length) || 0;
       const countEl = $("#navCartCount");
       if (countEl) {
         countEl.textContent = count;
         countEl.setAttribute("data-count", count);
       }
-    } catch (_) {}
+    } catch (_) { }
   }
 
   let pendingBookRoom = null;
@@ -649,7 +1065,9 @@
 
   function validateGuestAgainstCapacity(cap, adults, children) {
     if (!cap) {
-      return "Guest limits are not available. Please refresh the page.";
+      if (adults < 1) return "At least 1 adult is required.";
+      if (children < 0) return "Invalid number of children.";
+      return null;
     }
     if (adults < cap.minAdults) {
       return "At least " + cap.minAdults + " adult(s) required.";
@@ -667,8 +1085,7 @@
   }
 
   function openBookRoomModal(roomId, roomName, roomPrice) {
-    var roomKey = "R" + roomId;
-    var cap = roomsCapacityByRoomId[roomKey];
+    var cap = getRoomCapacityForId(roomId);
     pendingBookRoom = {
       id: roomId,
       name: roomName,
@@ -728,21 +1145,23 @@
   // --- Render rooms ---
   async function renderRooms() {
     try {
-      const res = await fetch("/api/booking/rooms");
-      const data = await res.json();
-      if (!data.success || !Array.isArray(data.rooms)) return;
-      validRoomIdsFromBackend = data.rooms.map(function (r) {
+      if (!Vara) return;
+      const result = await Vara.public.getRooms();
+      const rooms = result.rooms || [];
+      if (!result.ok || !Array.isArray(rooms) || rooms.length === 0) return;
+      validRoomIdsFromBackend = rooms.map(function (r) {
         return r.roomId || (r.id != null ? "R" + r.id : "");
       }).filter(Boolean);
       roomsCapacityByRoomId = {};
-      data.rooms.forEach(function (r) {
-        var rid = r.roomId || (r.id != null ? "R" + r.id : "");
-        if (rid && r.capacity && typeof r.capacity === "object") {
-          roomsCapacityByRoomId[rid] = r.capacity;
-        }
+      rooms.forEach(function (r) {
+        var cap = normalizeCapacity(r.capacity);
+        if (!cap) return;
+        roomCapacityLookupKeys(r.raw || r).forEach(function (key) {
+          if (key) roomsCapacityByRoomId[key] = cap;
+        });
       });
       const grid = $("#roomsGrid");
-      grid.innerHTML = data.rooms
+      grid.innerHTML = rooms
         .map(
           (room, idx) => {
             const imgSrc =
@@ -754,23 +1173,24 @@
             if (room.images && room.images.gallery && room.images.gallery.length)
               roomImages.push(...room.images.gallery);
             const roomImagesJson = roomImages.length ? JSON.stringify(roomImages) : "";
+            const price = room.price != null ? room.price : 0;
             return `
         <div class="room-card"${roomImagesJson ? ' data-room-images="' + roomImagesJson.replace(/"/g, "&quot;") + '" data-room-name="' + (room.name || "").replace(/"/g, "&quot;") + '"' : ""}>
           <div class="room-card__media">
             <img loading="lazy" alt="${escapeHtml(room.name)} cover" src="${imgSrc}">
           </div>
-          <span class="room-card__number">0${room.id}</span>
+          <span class="room-card__number">${room.id != null ? "0" + room.id : ""}</span>
           <h3 class="room-card__name">${escapeHtml(room.name)}</h3>
           <p class="room-card__desc">${escapeHtml(room.description)}</p>
-          <p class="room-card__price"><span>₹${room.price}</span> / night</p>
+          <p class="room-card__price"><span>₹${price}</span> / night</p>
           <div class="room-card__actions">
-            <button type="button" class="btn btn--outline btn--sm" data-add-cart="${room.id}" data-name="${escapeHtml(room.name)}" data-price="${room.price}">Add to cart</button>
+            <button type="button" class="btn btn--outline btn--sm" data-add-cart="${room.id != null ? room.id : (room.roomId ? String(room.roomId).replace(/^R/i, "") : "")}" data-name="${escapeHtml(room.name)}" data-price="${price}">Add to cart</button>
           </div>
           <div class="room-card__overlay">
             <div class="room-card__overlay-inner">
               <h3 class="room-card__overlay-title">${escapeHtml(room.name)}</h3>
               <p class="room-card__overlay-desc">${escapeHtml(room.description)}</p>
-              <p class="room-card__overlay-meta">From ₹${room.price} / night</p>
+              <p class="room-card__overlay-meta">From ₹${price} / night</p>
             </div>
           </div>
         </div>
@@ -974,7 +1394,7 @@
       if (raw) {
         try {
           urls = JSON.parse(raw);
-        } catch (err) {}
+        } catch (err) { }
       }
       var name = card.getAttribute("data-room-name") || "";
 
@@ -1150,6 +1570,11 @@
 
       syncTotal();
 
+      if (bookEventSubmitBtn) {
+        bookEventSubmitBtn.textContent =
+          pricePerPerson <= 0 ? "Confirm booking" : "Book & Pay";
+      }
+
       if (availableSpots <= 0 && bookEventSubmitBtn) {
         bookEventSubmitBtn.disabled = true;
         if (bookEventErrorEl) bookEventErrorEl.textContent = "No spots available for this event.";
@@ -1201,14 +1626,20 @@
           if (bookEventErrorEl) bookEventErrorEl.textContent = "Please fill all guest details.";
           return;
         }
+        if (guestCount !== 1 && guestCount !== 2) {
+          if (bookEventErrorEl) bookEventErrorEl.textContent = "Guest count must be 1 or 2.";
+          return;
+        }
 
         if (bookEventSubmitBtn) bookEventSubmitBtn.disabled = true;
+        if (!Vara) {
+          if (bookEventSubmitBtn) bookEventSubmitBtn.disabled = false;
+          if (bookEventErrorEl) bookEventErrorEl.textContent = "Booking service unavailable.";
+          return;
+        }
 
-        fetch("/api/booking/events/checkout", {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
+        Vara.events
+          .createBooking({
             eventId: pendingBookEvent.eventId,
             guest: {
               name: guestName,
@@ -1216,21 +1647,43 @@
               phone: guestPhone,
               guestCount: guestCount,
             },
-          }),
-        })
-          .then(function (res) {
-            return res.json().then(function (data) {
-              return { status: res.status, data: data };
-            });
           })
           .then(function (result) {
-            if (
-              result.status === 201 &&
-              result.data &&
-              result.data.data &&
-              result.data.data.razorpayOrderId &&
-              result.data.data.key
-            ) {
+            if (!result.ok) {
+              if (bookEventSubmitBtn) bookEventSubmitBtn.disabled = false;
+              if (bookEventErrorEl) {
+                if (result.status === 403) {
+                  bookEventErrorEl.textContent =
+                    result.message || "Event bookings are currently disabled for this property.";
+                } else if (result.status === 401) {
+                  bookEventErrorEl.textContent = "Please sign in to book this event.";
+                  openModal("#signInModal");
+                } else {
+                  bookEventErrorEl.textContent =
+                    result.message || "Could not create booking. Please try again.";
+                }
+              }
+              return;
+            }
+
+            var booking = result.booking;
+
+            // Free event: confirmed immediately — no Razorpay
+            if (booking.confirmed && !booking.needsPayment) {
+              if (bookEventSuccessEl) {
+                bookEventSuccessEl.textContent =
+                  result.message || "You're booked! This event is free — no payment needed.";
+                bookEventSuccessEl.style.display = "block";
+              }
+              if (bookEventSubmitBtn) {
+                bookEventSubmitBtn.disabled = false;
+                bookEventSubmitBtn.textContent = "Booked";
+              }
+              return;
+            }
+
+            // Paid event: open Razorpay with order from createBooking response
+            if (booking.needsPayment) {
               closeAllModals();
 
               if (!window.Razorpay) {
@@ -1240,13 +1693,11 @@
                 return;
               }
 
-              var bookingData = result.data.data;
-
               var options = {
-                key: bookingData.key,
-                amount: bookingData.totalAmount * 100,
+                key: booking.key,
+                amount: Math.round(Number(booking.totalAmount || 0) * 100),
                 currency: "INR",
-                order_id: bookingData.razorpayOrderId,
+                order_id: booking.razorpayOrderId,
                 name: "Prathibhimba",
                 description: "Event Booking",
                 prefill: {
@@ -1255,27 +1706,20 @@
                   contact: guestPhone,
                 },
                 handler: function (response) {
-                  fetch("/api/payment/verify-event", {
-                    method: "POST",
-                    credentials: "same-origin",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
+                  Vara.events
+                    .verifyPayment({
                       razorpay_order_id: response.razorpay_order_id,
                       razorpay_payment_id: response.razorpay_payment_id,
                       razorpay_signature: response.razorpay_signature,
-                    }),
-                  })
-                    .then(function (r) {
-                      return r.json();
                     })
-                    .then(function (data) {
-                      if (data && data.success) {
+                    .then(function (vr) {
+                      if (vr.ok) {
                         if (bookEventSubmitBtn) bookEventSubmitBtn.disabled = false;
+                        window.location.href = "/?payment=success&type=event";
                       } else {
                         alert(
-                          data && data.message
-                            ? data.message
-                            : "Payment verification failed. Please contact support."
+                          vr.message ||
+                            "Payment verification failed. Please contact support."
                         );
                         if (bookEventSubmitBtn) bookEventSubmitBtn.disabled = false;
                         openBookEventModal(pendingBookEvent);
@@ -1300,21 +1744,22 @@
               rzp.on("payment.failed", function (response) {
                 alert(
                   "Payment failed: " +
-                    (response && response.error && response.error.description
-                      ? response.error.description
-                      : "Please try again.")
+                  (response && response.error && response.error.description
+                    ? response.error.description
+                    : "Please try again.")
                 );
                 if (bookEventSubmitBtn) bookEventSubmitBtn.disabled = false;
                 openBookEventModal(pendingBookEvent);
               });
 
               rzp.open();
-            } else {
-              if (bookEventSubmitBtn) bookEventSubmitBtn.disabled = false;
-              if (bookEventErrorEl) {
-                bookEventErrorEl.textContent =
-                  (result.data && result.data.message) || "Could not create booking. Please try again.";
-              }
+              return;
+            }
+
+            if (bookEventSubmitBtn) bookEventSubmitBtn.disabled = false;
+            if (bookEventErrorEl) {
+              bookEventErrorEl.textContent =
+                result.message || "Could not create booking. Please try again.";
             }
           })
           .catch(function () {
@@ -1389,12 +1834,13 @@
 
     initBookEventForm();
 
-    fetch("/api/events")
-      .then(function (res) {
-        return res.json();
-      })
-      .then(function (data) {
-        var raw = (data && (data.data || data.events)) || [];
+    if (!Vara) {
+      showEventsEmptyState();
+    } else {
+    Vara.public
+      .getEvents()
+      .then(function (result) {
+        var raw = result.ok ? result.events : [];
         if (!Array.isArray(raw) || raw.length === 0) {
           showEventsEmptyState();
           return;
@@ -1441,7 +1887,7 @@
           return {
             subtitle: "Upcoming Events",
             title: ev.name || "Event",
-            eventId: ev._id || ev.id,
+            eventId: ev.id,
             maxPeopleAllowed: ev.maxPeopleAllowed,
             curPeopleEnrolled: ev.curPeopleEnrolled,
             pricePerPerson: ev.pricePerPerson,
@@ -1454,8 +1900,8 @@
             brochure: ev.brochure || null,
             gallery: Array.isArray(ev.gallery)
               ? ev.gallery.filter(function (u) {
-                  return u && String(u).trim();
-                })
+                return u && String(u).trim();
+              })
               : [],
           };
         });
@@ -1537,6 +1983,7 @@
       .catch(function () {
         // If events API fails, keep existing static copy visible
       });
+    }
   })();
 
   // --- Hero slider (4 images, 5s) ---
@@ -1740,7 +2187,7 @@
       windowEl.setAttribute("data-lenis-prevent", "true");
       messagesEl.setAttribute("data-lenis-prevent", "true");
       inputEl.setAttribute("data-lenis-prevent", "true");
-    } catch (_) {}
+    } catch (_) { }
 
     var chatbotHistory = [];
     var isSending = false;
@@ -1826,10 +2273,14 @@
         addBubble(text, "user");
         setTyping(true);
 
+        var chatHeaders = { "Content-Type": "application/json" };
+        var guestToken = getGuestToken();
+        if (guestToken) chatHeaders["Authorization"] = "Bearer " + guestToken;
+
         var res = await fetch("/api/chat/chatbot", {
           method: "POST",
           credentials: "same-origin",
-          headers: { "Content-Type": "application/json" },
+          headers: chatHeaders,
           body: JSON.stringify({
             message: text,
             history: chatbotHistory,
@@ -1878,17 +2329,19 @@
       if (isOpen) floatBtn.style.display = "none";
       else floatBtn.style.display = "";
       floatBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+      windowEl.setAttribute("aria-hidden", isOpen ? "false" : "true");
       applyChatbotAuthUI();
       setTimeout(function () {
         try {
           if (currentUser && inputEl && !inputEl.disabled) inputEl.focus();
-        } catch (_) {}
+        } catch (_) { }
       }, 50);
     });
 
     if (closeBtn) {
       closeBtn.addEventListener("click", function () {
         windowEl.classList.remove("is-open");
+        windowEl.setAttribute("aria-hidden", "true");
         floatBtn.setAttribute("aria-expanded", "false");
         floatBtn.style.display = "";
       });
@@ -1950,6 +2403,7 @@
       if (e.key !== "Escape") return;
       if (!windowEl.classList.contains("is-open")) return;
       windowEl.classList.remove("is-open");
+      windowEl.setAttribute("aria-hidden", "true");
       floatBtn.setAttribute("aria-expanded", "false");
       floatBtn.style.display = "";
     });
@@ -1967,7 +2421,7 @@
           sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
           window.location.href = "/cart";
         }
-      } catch (_) {}
+      } catch (_) { }
     }
   });
   renderRooms();
@@ -2013,13 +2467,18 @@
   (function loadSiteGalleryReel() {
     var track = document.getElementById("galleryReelTrack");
     if (!track) return;
-    fetch("/api/site-gallery")
-      .then(function (r) {
-        return r.json();
-      })
-      .then(function (data) {
+    if (!Vara) {
+      renderSiteGalleryTrack(DEFAULT_SITE_GALLERY_URLS);
+      if (typeof window.initGalleryReel === "function") window.initGalleryReel();
+      return;
+    }
+    Vara.public
+      .getSiteGallery()
+      .then(function (result) {
         var urls =
-          data && data.images && data.images.length ? data.images : DEFAULT_SITE_GALLERY_URLS;
+          result.ok && result.images && result.images.length
+            ? result.images
+            : DEFAULT_SITE_GALLERY_URLS;
         renderSiteGalleryTrack(urls);
         if (typeof window.initGalleryReel === "function") window.initGalleryReel();
       })

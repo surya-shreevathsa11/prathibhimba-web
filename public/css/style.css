@@ -2265,9 +2265,18 @@ main {
 }
 
 .footer__vara-logo {
-  display: block;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.4rem;
   flex-shrink: 0;
-  line-height: 0;
+  color: inherit;
+  text-decoration: none;
+}
+.footer__vara-text {
+  font-size: 0.75rem;
+  line-height: 1.3;
+  white-space: nowrap;
 }
 .footer__vara-img {
   display: block;
@@ -2934,10 +2943,45 @@ main {
 .my-bookings__total { font-weight: 500; }
 .my-bookings__status { text-transform: capitalize; }
 .my-bookings__status--confirmed { color: var(--color-ok, #0a7); }
-.my-bookings__status--pending { color: var(--color-burnt-copper, #b8860b); }
+.my-bookings__status--pending,
+.my-bookings__status--requested { color: var(--color-burnt-copper, #b8860b); }
+.my-bookings__status--approved { color: var(--color-ok, #0a7); }
+.my-bookings__status--rejected { color: #a33; }
 .my-bookings__status--cancelled { color: var(--text-muted, #999); }
+.my-bookings__status-copy {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--text-secondary, #555);
+  line-height: 1.35;
+}
+.my-bookings__actions {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  margin-top: 0.15rem;
+}
+.my-bookings__hint {
+  margin: 0;
+  flex: 1 1 100%;
+  font-size: 0.78rem;
+  color: var(--text-muted, #777);
+}
+.my-bookings__pay-btn { min-width: 6.5rem; }
 .my-bookings__empty,
 .my-bookings__error { margin: 1rem 0 0; color: var(--text-muted); font-size: 0.9rem; }
+.cart__request-success {
+  margin: 0.5rem 0 1rem;
+  color: var(--text-secondary, #555);
+  line-height: 1.5;
+}
+.cart__request-success-hint {
+  margin: 0 0 1.25rem;
+  font-size: 0.9rem;
+  color: var(--text-muted, #777);
+}
 .modal__title {
   margin-bottom: 0.5rem;
 }
@@ -2976,7 +3020,7 @@ main {
   .form__row { grid-template-columns: 1fr; }
 }
 .cart__list {
-  max-height: 280px;
+  max-height: min(70vh, 520px);
   overflow-y: auto;
   margin-bottom: 1rem;
 }
@@ -3002,6 +3046,59 @@ main {
 }
 .cart__item-breakdown__row { margin-bottom: 0.2rem; }
 .cart__item-breakdown__row:last-child { margin-bottom: 0; }
+.cart__item-breakdown__title {
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 0.35rem;
+  opacity: 0.85;
+}
+.cart__item-type {
+  font-weight: 400;
+  font-size: 0.85em;
+  color: var(--text-muted);
+}
+.cart__item-prepaid {
+  margin-top: 0.65rem;
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--border-light);
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+.cart__item-prepaid__title {
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin: 0 0 0.35rem;
+  color: var(--text-primary);
+}
+.cart__item-prepaid__range {
+  margin: 0 0 0.4rem;
+}
+.cart__item-prepaid__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.cart__item-prepaid__option {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.25rem 0;
+}
+.cart__item-prepaid__refund {
+  font-style: normal;
+  opacity: 0.85;
+}
+.cart__payable {
+  margin: -0.5rem 0 1rem;
+  font-size: 0.9rem;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+.cart__payable strong {
+  color: var(--color-burnt-copper);
+}
 .cart__item-remove {
   flex-shrink: 0;
   padding: 0.35rem 0.6rem;
@@ -3690,5 +3787,21 @@ body.page-cart .nav {
   .btn {
     padding: 0.75rem 1.25rem;
     font-size: 0.75rem;
+  }
+}
+
+/* Phones: keep the Vara credit centred below the brand block */
+@media (max-width: 768px) {
+  .footer__wrap.footer__wrap--compact {
+    flex-direction: column;
+    margin-right: auto;
+    gap: 1rem;
+  }
+  .footer__wrap--compact .footer__vara-logo {
+    order: 1;
+  }
+  .footer--compact .footer__wrap--compact .footer__brand-block {
+    flex: none;
+    transform: none;
   }
 }
